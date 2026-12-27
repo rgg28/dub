@@ -1,0 +1,190 @@
+name: Compilar DobladorIA Windows
+
+on:
+  push:
+    branches:
+      - main
+      - master
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      # -------------------------------------------------------
+      # Descargar repositorio
+      # -------------------------------------------------------
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      # -------------------------------------------------------
+      # Python
+      # -------------------------------------------------------
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.9"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      # -------------------------------------------------------
+      # FFmpeg portable
+      # -------------------------------------------------------
+      - name: Descargar FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+
+          Invoke-WebRequest `
+            -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" `
+            -OutFile "ffmpeg.zip"
+
+          Expand-Archive `
+            -Path "ffmpeg.zip" `
+            -DestinationPath "ffmpeg_temp" `
+            -Force
+
+          $ffmpegExe = Get-ChildItem `
+            -Path "ffmpeg_temp" `
+            -Filter "ffmpeg.exe" `
+            -Recurse |
+            Select-Object -First 1
+
+          if (-not $ffmpegExe) {
+            throw "No se encontró ffmpeg.exe."
+          }
+
+          Copy-Item `
+            $ffmpegExe.FullName `
+            -Destination "bin\ffmpeg.exe" `
+            -Force
+
+          Remove-Item "ffmpeg.zip" -Force
+          Remove-Item "ffmpeg_temp" -Recurse -Force
+
+          if (-not (Test-Path "bin\ffmpeg.exe")) {
+            throw "No se pudo preparar FFmpeg."
+          }
+
+      # -------------------------------------------------------
+      # Actualizar herramientas
+      # -------------------------------------------------------
+      - name: Actualizar pip
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+
+      # -------------------------------------------------------
+      # Instalar dependencias
+      # -------------------------------------------------------
+      - name: Instalar dependencias de IA
+        run: |
+          python -m pip install -r requirements.txt
+
+      # -------------------------------------------------------
+      # Verificar dependencias
+      # -------------------------------------------------------
+      - name: Verificar instalaciones
+        shell: pwsh
+        run: |
+          python -c "import torch; print('PyTorch:', torch.__version__)"
+          python -c "import torchaudio; print('TorchAudio:', torchaudio.__version__)"
+          python -c "import torchvision; print('TorchVision:', torchvision.__version__)"
+          python -c "import torchcodec; print('TorchCodec:', torchcodec.__version__)"
+          python -c "import transformers; print('Transformers:', transformers.__version__)"
+          python -c "import whisperx; print('WhisperX: OK')"
+          python -c "from TTS.api import TTS; print('Coqui TTS: OK')"
+          python -c "import demucs; print('Demucs: OK')"
+
+          python -m pip check
+
+      # -------------------------------------------------------
+      # Compilar aplicación
+      # -------------------------------------------------------
+      - name: Compilar con PyInstaller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          pyinstaller `
+            --noconfirm `
+            --clean `
+            --onedir `
+            --windowed `
+            --name "DobladorIA" `
+            --add-data "bin;bin" `
+            --collect-all customtkinter `
+            --collect-all torch `
+            --collect-all torchaudio `
+            --collect-all torchvision `
+            --collect-all torchcodec `
+            --collect-all transformers `
+            --collect-all whisperx `
+            --collect-all faster_whisper `
+            --collect-all demucs `
+            --collect-all TTS `
+            --collect-all coqpit `
+            --collect-all pyannote `
+            --collect-all pydub `
+            --copy-metadata torch `
+            --copy-metadata torchaudio `
+            --copy-metadata torchvision `
+            --copy-metadata torchcodec `
+            --copy-metadata transformers `
+            --copy-metadata whisperx `
+            --copy-metadata faster-whisper `
+            --copy-metadata demucs `
+            --copy-metadata coqui-tts `
+            --copy-metadata pyannote.audio `
+            --hidden-import "torchcodec" `
+            --hidden-import "demucs.separate" `
+            --hidden-import "whisperx" `
+            --hidden-import "TTS.api" `
+            main.py
+
+          if (-not (Test-Path "dist\DobladorIA\DobladorIA.exe")) {
+            throw "No se generó DobladorIA.exe."
+          }
+
+      # -------------------------------------------------------
+      # Comprobar FFmpeg empaquetado
+      # -------------------------------------------------------
+      - name: Comprobar archivos portable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if (-not (Test-Path "dist\DobladorIA\bin\ffmpeg.exe")) {
+            throw "FFmpeg no fue incluido en el programa."
+          }
+
+          Write-Host "Ejecutable y FFmpeg encontrados."
+
+      # -------------------------------------------------------
+      # Crear ZIP portable
+      # -------------------------------------------------------
+      - name: Comprimir programa
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -Path "dist\DobladorIA" `
+            -DestinationPath "DobladorIA-Windows-x64.zip" `
+            -CompressionLevel Optimal `
+            -Force
+
+      # -------------------------------------------------------
+      # Publicar descarga
+      # -------------------------------------------------------
+      - name: Publicar programa portable
+        uses: actions/upload-artifact@v4
+        with:
+          name: DobladorIA-Windows-x64
+          path: DobladorIA-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
