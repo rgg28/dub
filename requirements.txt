@@ -1,11 +1,25 @@
-customtkinter
-faster-whisper
-whisperx
-demucs
-coqui-tts
-deep-translator
-pydub
-torch
-torchaudio
-torchcodec
-pyinstaller
+# Interfaz
+customtkinter==5.2.2
+
+# Motor de audio e IA
+torch==2.8.0
+torchaudio==2.8.0
+torchvision==0.23.0
+torchcodec==0.7.0
+
+# Transcripción y alineación
+whisperx==3.8.5
+transformers==4.57.3
+
+# Separación de voces
+demucs==4.0.1
+
+# Clonación de voz
+coqui-tts==0.27.5
+
+# Traducción y manipulación de audio
+deep-translator==1.11.4
+pydub==0.25.1
+
+# Empaquetado
+pyinstaller==6.17.0
