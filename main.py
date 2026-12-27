@@ -13,35 +13,52 @@ ctk.set_default_color_theme("blue")
 
 class AppDoblaje(ctk.CTk):
 
+    ETAPAS = [
+        ("demucs", "Demucs", "Separación de voces"),
+        ("whisper", "WhisperX Medium", "Transcripción y alineación"),
+        ("xtts", "XTTS-v2", "Generación de voces")
+    ]
+
     def __init__(self):
         super().__init__()
 
         self.title("AI Movie Dubber Pro")
-        self.geometry("620x450")
+        self.geometry("700x680")
         self.resizable(False, False)
 
         self.ruta_entrada = ""
         self.procesando = False
 
+        self.etapas_ui = {}
+        self.etapa_actual = None
+
         ctk.CTkLabel(
             self,
             text="Doblador de Películas con IA",
-            font=("Segoe UI", 22, "bold")
-        ).pack(pady=(20, 10))
+            font=("Segoe UI", 23, "bold")
+        ).pack(pady=(18, 5))
+
+        ctk.CTkLabel(
+            self,
+            text="Procesamiento y doblaje automático mediante inteligencia artificial",
+            font=("Segoe UI", 11),
+            text_color="gray"
+        ).pack(pady=(0, 12))
 
         self.btn_seleccionar = ctk.CTkButton(
             self,
             text="Seleccionar Película / Video",
             command=self.elegir_archivo,
-            width=260,
+            width=280,
             height=40
         )
-        self.btn_seleccionar.pack(pady=8)
+        self.btn_seleccionar.pack(pady=6)
 
         self.lbl_archivo = ctk.CTkLabel(
             self,
             text="Ningún archivo seleccionado",
-            text_color="gray"
+            text_color="gray",
+            wraplength=580
         )
         self.lbl_archivo.pack(pady=4)
 
@@ -49,7 +66,7 @@ class AppDoblaje(ctk.CTk):
             self,
             fg_color="transparent"
         )
-        frame_opciones.pack(pady=10)
+        frame_opciones.pack(pady=8)
 
         ctk.CTkLabel(
             frame_opciones,
@@ -61,31 +78,128 @@ class AppDoblaje(ctk.CTk):
             values=["es", "en", "pt", "fr", "it"],
             width=120
         )
-
         self.combo_idioma.set("es")
         self.combo_idioma.grid(row=0, column=1, padx=10)
 
         self.entry_hf = ctk.CTkEntry(
             self,
-            placeholder_text=(
-                "Token HuggingFace (opcional: identificación de personajes)"
-            ),
-            width=450
+            placeholder_text="Token HuggingFace (opcional: identificación de personajes)",
+            width=480
         )
-        self.entry_hf.pack(pady=8)
+        self.entry_hf.pack(pady=7)
+
+        # Progreso general
+        ctk.CTkLabel(
+            self,
+            text="Progreso general",
+            font=("Segoe UI", 13, "bold")
+        ).pack(pady=(10, 2))
 
         self.barra = ctk.CTkProgressBar(
             self,
-            width=460
+            width=480
         )
         self.barra.set(0)
-        self.barra.pack(pady=(18, 5))
+        self.barra.pack(pady=5)
 
         self.lbl_estado = ctk.CTkLabel(
             self,
-            text="Listo para iniciar"
+            text="Listo para iniciar",
+            font=("Segoe UI", 12)
         )
         self.lbl_estado.pack(pady=5)
+
+        # Monitor de modelos
+        self.frame_modelos = ctk.CTkFrame(
+            self,
+            width=520,
+            corner_radius=12
+        )
+        self.frame_modelos.pack(
+            fill="x",
+            padx=55,
+            pady=(10, 8)
+        )
+
+        ctk.CTkLabel(
+            self.frame_modelos,
+            text="Monitor de modelos IA",
+            font=("Segoe UI", 15, "bold")
+        ).pack(pady=(12, 8))
+
+        for clave, nombre, descripcion in self.ETAPAS:
+
+            fila = ctk.CTkFrame(
+                self.frame_modelos,
+                fg_color="transparent"
+            )
+            fila.pack(
+                fill="x",
+                padx=15,
+                pady=5
+            )
+
+            columna = ctk.CTkFrame(
+                fila,
+                fg_color="transparent"
+            )
+            columna.pack(
+                side="left",
+                fill="x",
+                expand=True
+            )
+
+            titulo = ctk.CTkLabel(
+                columna,
+                text=nombre,
+                font=("Segoe UI", 12, "bold"),
+                anchor="w"
+            )
+            titulo.pack(anchor="w")
+
+            detalle = ctk.CTkLabel(
+                columna,
+                text=descripcion,
+                font=("Segoe UI", 10),
+                text_color="gray",
+                anchor="w"
+            )
+            detalle.pack(anchor="w")
+
+            estado = ctk.CTkLabel(
+                fila,
+                text="Pendiente",
+                width=145,
+                text_color="gray",
+                font=("Segoe UI", 10)
+            )
+            estado.pack(side="right", padx=5)
+
+            indicador = ctk.CTkProgressBar(
+                self.frame_modelos,
+                height=5,
+                mode="indeterminate"
+            )
+            indicador.pack(
+                fill="x",
+                padx=15,
+                pady=(0, 5)
+            )
+            indicador.stop()
+            indicador.set(0)
+
+            self.etapas_ui[clave] = {
+                "estado": estado,
+                "indicador": indicador
+            }
+
+        ctk.CTkLabel(
+            self.frame_modelos,
+            text="El porcentaje de descarga aparecerá cuando el motor proporcione datos reales.",
+            font=("Segoe UI", 9),
+            text_color="gray",
+            wraplength=480
+        ).pack(pady=(5, 10))
 
         self.btn_iniciar = ctk.CTkButton(
             self,
@@ -93,14 +207,22 @@ class AppDoblaje(ctk.CTk):
             command=self.iniciar_proceso,
             fg_color="#1f8b4c",
             hover_color="#145a32",
-            width=260,
+            width=280,
             height=45
         )
-        self.btn_iniciar.pack(pady=15)
+        self.btn_iniciar.pack(pady=10)
 
-        self.protocol("WM_DELETE_WINDOW", self.cerrar_programa)
+        self.protocol(
+            "WM_DELETE_WINDOW",
+            self.cerrar_programa
+        )
+
+    # ---------------------------------------------------------
+    # Selección de archivo
+    # ---------------------------------------------------------
 
     def elegir_archivo(self):
+
         archivo = filedialog.askopenfilename(
             filetypes=[
                 (
@@ -118,26 +240,152 @@ class AppDoblaje(ctk.CTk):
                 text_color="white"
             )
 
+    # ---------------------------------------------------------
+    # Monitor de modelos
+    # ---------------------------------------------------------
+
+    def reiniciar_monitor(self):
+
+        self.etapa_actual = None
+
+        for clave in self.etapas_ui:
+
+            elemento = self.etapas_ui[clave]
+
+            elemento["indicador"].stop()
+            elemento["indicador"].set(0)
+
+            elemento["estado"].configure(
+                text="Pendiente",
+                text_color="gray"
+            )
+
+    def activar_etapa(self, clave):
+
+        orden = ["demucs", "whisper", "xtts"]
+
+        if clave not in orden:
+            return
+
+        indice_actual = orden.index(clave)
+
+        # Marcar etapas anteriores como completadas
+        for anterior in orden[:indice_actual]:
+
+            elemento = self.etapas_ui[anterior]
+
+            elemento["indicador"].stop()
+            elemento["indicador"].set(1)
+
+            elemento["estado"].configure(
+                text="Completado",
+                text_color="#35c978"
+            )
+
+        elemento = self.etapas_ui[clave]
+
+        elemento["estado"].configure(
+            text="Inicializando / descargando...",
+            text_color="#e5b94b"
+        )
+
+        elemento["indicador"].start()
+
+        self.etapa_actual = clave
+
+    def completar_monitor(self):
+
+        for clave in self.etapas_ui:
+
+            elemento = self.etapas_ui[clave]
+
+            elemento["indicador"].stop()
+            elemento["indicador"].set(1)
+
+            elemento["estado"].configure(
+                text="Completado",
+                text_color="#35c978"
+            )
+
+    def detener_monitor(self):
+
+        for clave in self.etapas_ui:
+
+            elemento = self.etapas_ui[clave]
+
+            elemento["indicador"].stop()
+
+            if clave == self.etapa_actual:
+                elemento["estado"].configure(
+                    text="Interrumpido",
+                    text_color="#e05b5b"
+                )
+
+    def detectar_etapa(self, texto):
+
+        texto = str(texto).lower()
+
+        if any(palabra in texto for palabra in [
+            "demucs",
+            "separando voces",
+            "separar voces",
+            "separación de voces"
+        ]):
+            return "demucs"
+
+        if any(palabra in texto for palabra in [
+            "whisper",
+            "transcrib",
+            "alineando",
+            "alignment"
+        ]):
+            return "whisper"
+
+        if any(palabra in texto for palabra in [
+            "xtts",
+            "tts",
+            "generando voz",
+            "sintetizando"
+        ]):
+            return "xtts"
+
+        return None
+
+    # ---------------------------------------------------------
+    # Comunicación con el motor
+    # ---------------------------------------------------------
+
     def actualizar_ui(self, porcentaje, texto):
-        """
-        Este método siempre se ejecuta en el hilo principal de Tkinter.
-        """
-        self.barra.set(max(0, min(1, porcentaje)))
-        self.lbl_estado.configure(text=texto)
+
+        porcentaje = max(0, min(1, porcentaje))
+
+        self.barra.set(porcentaje)
+        self.lbl_estado.configure(text=str(texto))
+
+        etapa = self.detectar_etapa(texto)
+
+        if etapa and etapa != self.etapa_actual:
+            self.activar_etapa(etapa)
 
     def notificar_desde_hilo(self, porcentaje, texto):
-        """
-        Permite que el motor informe progreso desde el hilo secundario.
-        """
+
         try:
             self.after(
                 0,
-                lambda: self.actualizar_ui(porcentaje, texto)
+                lambda: self.actualizar_ui(
+                    porcentaje,
+                    texto
+                )
             )
         except Exception:
             pass
 
+    # ---------------------------------------------------------
+    # Inicio del doblaje
+    # ---------------------------------------------------------
+
     def iniciar_proceso(self):
+
         if self.procesando:
             return
 
@@ -174,6 +422,7 @@ class AppDoblaje(ctk.CTk):
         self.btn_seleccionar.configure(state="disabled")
 
         self.barra.set(0)
+        self.reiniciar_monitor()
 
         self.lbl_estado.configure(
             text="Preparando el motor de doblaje..."
@@ -192,8 +441,14 @@ class AppDoblaje(ctk.CTk):
 
         hilo.start()
 
+    # ---------------------------------------------------------
+    # Ejecución del motor
+    # ---------------------------------------------------------
+
     def ejecutar_motor(self, entrada, salida, idioma, token):
+
         try:
+
             motor = MotorDoblaje(
                 hf_token=token,
                 callback_progreso=self.notificar_desde_hilo
@@ -211,6 +466,7 @@ class AppDoblaje(ctk.CTk):
             )
 
         except Exception as error:
+
             detalle = traceback.format_exc()
 
             try:
@@ -220,6 +476,7 @@ class AppDoblaje(ctk.CTk):
                     encoding="utf-8"
                 ) as archivo:
                     archivo.write(detalle)
+
             except Exception:
                 pass
 
@@ -230,13 +487,20 @@ class AppDoblaje(ctk.CTk):
                 lambda: self.proceso_fallido(mensaje)
             )
 
+    # ---------------------------------------------------------
+    # Finalización
+    # ---------------------------------------------------------
+
     def proceso_completado(self, salida):
+
         self.procesando = False
 
         self.btn_iniciar.configure(state="normal")
         self.btn_seleccionar.configure(state="normal")
 
         self.barra.set(1)
+
+        self.completar_monitor()
 
         self.lbl_estado.configure(
             text="Doblaje completado."
@@ -249,10 +513,13 @@ class AppDoblaje(ctk.CTk):
         )
 
     def proceso_fallido(self, mensaje):
+
         self.procesando = False
 
         self.btn_iniciar.configure(state="normal")
         self.btn_seleccionar.configure(state="normal")
+
+        self.detener_monitor()
 
         self.lbl_estado.configure(
             text="El doblaje no pudo completarse."
@@ -265,8 +532,14 @@ class AppDoblaje(ctk.CTk):
             + "\n\nConsulta error_doblador.log para ver los detalles."
         )
 
+    # ---------------------------------------------------------
+    # Cierre
+    # ---------------------------------------------------------
+
     def cerrar_programa(self):
+
         if self.procesando:
+
             messagebox.showwarning(
                 "Procesamiento activo",
                 "El doblaje todavía está en ejecución. "
@@ -278,5 +551,6 @@ class AppDoblaje(ctk.CTk):
 
 
 if __name__ == "__main__":
+
     app = AppDoblaje()
     app.mainloop()
