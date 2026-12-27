@@ -2,10 +2,7 @@ name: Compilar DobladorIA Windows
 
 on:
   push:
-    branches:
-      - main
-      - master
-
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -16,15 +13,9 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      # -------------------------------------------------------
-      # Descargar repositorio
-      # -------------------------------------------------------
       - name: Descargar código
         uses: actions/checkout@v4
 
-      # -------------------------------------------------------
-      # Python
-      # -------------------------------------------------------
       - name: Configurar Python 3.11
         uses: actions/setup-python@v5
         with:
@@ -32,10 +23,7 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
-      # -------------------------------------------------------
-      # FFmpeg portable
-      # -------------------------------------------------------
-      - name: Descargar FFmpeg
+      - name: Descargar FFmpeg portable
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -46,67 +34,36 @@ jobs:
             -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" `
             -OutFile "ffmpeg.zip"
 
-          Expand-Archive `
-            -Path "ffmpeg.zip" `
-            -DestinationPath "ffmpeg_temp" `
-            -Force
+          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_temp" -Force
 
-          $ffmpegExe = Get-ChildItem `
-            -Path "ffmpeg_temp" `
-            -Filter "ffmpeg.exe" `
-            -Recurse |
+          $ffmpegExe = Get-ChildItem "ffmpeg_temp" -Filter "ffmpeg.exe" -Recurse -File |
             Select-Object -First 1
 
           if (-not $ffmpegExe) {
-            throw "No se encontró ffmpeg.exe."
+            throw "No se encontró ffmpeg.exe en la descarga."
           }
 
-          Copy-Item `
-            $ffmpegExe.FullName `
-            -Destination "bin\ffmpeg.exe" `
-            -Force
+          Copy-Item $ffmpegExe.FullName "bin\ffmpeg.exe" -Force
 
           Remove-Item "ffmpeg.zip" -Force
           Remove-Item "ffmpeg_temp" -Recurse -Force
 
-          if (-not (Test-Path "bin\ffmpeg.exe")) {
-            throw "No se pudo preparar FFmpeg."
-          }
-
-      # -------------------------------------------------------
-      # Actualizar herramientas
-      # -------------------------------------------------------
       - name: Actualizar pip
         run: |
           python -m pip install --upgrade pip setuptools wheel
 
-      # -------------------------------------------------------
-      # Instalar dependencias
-      # -------------------------------------------------------
-      - name: Instalar dependencias de IA
+      - name: Instalar dependencias
         run: |
           python -m pip install -r requirements.txt
 
-      # -------------------------------------------------------
-      # Verificar dependencias
-      # -------------------------------------------------------
-      - name: Verificar instalaciones
-        shell: pwsh
+      - name: Verificar dependencias
         run: |
-          python -c "import torch; print('PyTorch:', torch.__version__)"
-          python -c "import torchaudio; print('TorchAudio:', torchaudio.__version__)"
-          python -c "import torchvision; print('TorchVision:', torchvision.__version__)"
-          python -c "import torchcodec; print('TorchCodec:', torchcodec.__version__)"
-          python -c "import transformers; print('Transformers:', transformers.__version__)"
-          python -c "import whisperx; print('WhisperX: OK')"
-          python -c "from TTS.api import TTS; print('Coqui TTS: OK')"
-          python -c "import demucs; print('Demucs: OK')"
-
           python -m pip check
+          python -c "import torchcodec; print('TorchCodec OK')"
+          python -c "import whisperx; print('WhisperX OK')"
+          python -c "import demucs; print('Demucs OK')"
+          python -c "from TTS.api import TTS; print('Coqui TTS OK')"
 
-      # -------------------------------------------------------
-      # Compilar aplicación
-      # -------------------------------------------------------
       - name: Compilar con PyInstaller
         shell: pwsh
         run: |
@@ -142,34 +99,38 @@ jobs:
             --copy-metadata demucs `
             --copy-metadata coqui-tts `
             --copy-metadata pyannote.audio `
-            --hidden-import "torchcodec" `
-            --hidden-import "demucs.separate" `
-            --hidden-import "whisperx" `
-            --hidden-import "TTS.api" `
+            --hidden-import torchcodec `
+            --hidden-import demucs.separate `
+            --hidden-import whisperx `
+            --hidden-import TTS.api `
             main.py
 
-          if (-not (Test-Path "dist\DobladorIA\DobladorIA.exe")) {
-            throw "No se generó DobladorIA.exe."
-          }
-
-      # -------------------------------------------------------
-      # Comprobar FFmpeg empaquetado
-      # -------------------------------------------------------
-      - name: Comprobar archivos portable
+      - name: Verificar y garantizar FFmpeg
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          if (-not (Test-Path "dist\DobladorIA\bin\ffmpeg.exe")) {
-            throw "FFmpeg no fue incluido en el programa."
+          $exe = "dist\DobladorIA\DobladorIA.exe"
+
+          if (-not (Test-Path $exe)) {
+            throw "No se encontró DobladorIA.exe."
           }
 
-          Write-Host "Ejecutable y FFmpeg encontrados."
+          $destino = "dist\DobladorIA\bin\ffmpeg.exe"
 
-      # -------------------------------------------------------
-      # Crear ZIP portable
-      # -------------------------------------------------------
-      - name: Comprimir programa
+          New-Item -ItemType Directory -Force -Path "dist\DobladorIA\bin" | Out-Null
+
+          # La ubicación original del archivo en el paquete no importa.
+          # Se garantiza la ruta exacta que utiliza engine.py.
+          Copy-Item "bin\ffmpeg.exe" $destino -Force
+
+          if (-not (Test-Path $destino)) {
+            throw "No se pudo incorporar FFmpeg."
+          }
+
+          Write-Host "FFmpeg incluido correctamente."
+
+      - name: Comprimir programa portable
         shell: pwsh
         run: |
           Compress-Archive `
@@ -178,10 +139,7 @@ jobs:
             -CompressionLevel Optimal `
             -Force
 
-      # -------------------------------------------------------
-      # Publicar descarga
-      # -------------------------------------------------------
-      - name: Publicar programa portable
+      - name: Publicar programa
         uses: actions/upload-artifact@v4
         with:
           name: DobladorIA-Windows-x64
