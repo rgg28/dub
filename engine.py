@@ -4,6 +4,10 @@ import time
 import subprocess
 import logging
 import importlib
+import threading
+import traceback
+import datetime
+
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -56,13 +60,11 @@ class MonitorDescargas:
             return "desconocido"
 
         valor = float(valor)
-
         unidades = ["B", "KB", "MB", "GB", "TB"]
 
         for unidad in unidades:
             if valor < 1024:
                 return f"{valor:.1f} {unidad}"
-
             valor /= 1024
 
         return f"{valor:.1f} PB"
@@ -84,16 +86,12 @@ class MonitorDescargas:
 
             def update(self, n=1):
                 resultado = super().update(n)
-
                 monitor.actualizar(self)
-
                 return resultado
 
             def refresh(self, *args, **kwargs):
                 resultado = super().refresh(*args, **kwargs)
-
                 monitor.actualizar(self)
-
                 return resultado
 
             def close(self):
@@ -114,20 +112,20 @@ class MonitorDescargas:
         if not forzar and ahora - barra._monitor_ultimo < 0.4:
             return
 
-        transcurrido = max(
-            ahora - barra._monitor_inicio,
-            0.001
-        )
-
         bytes_actuales = getattr(barra, "n", 0)
         bytes_totales = getattr(barra, "total", None)
 
         diferencia = bytes_actuales - barra._monitor_n_anterior
 
-        velocidad_instantanea = diferencia / max(
+        intervalo = max(
             ahora - barra._monitor_ultimo,
             0.001
-        ) if barra._monitor_ultimo else 0
+        )
+
+        velocidad_instantanea = (
+            diferencia / intervalo
+            if barra._monitor_ultimo else 0
+        )
 
         if velocidad_instantanea > 0:
             barra._monitor_velocidad = velocidad_instantanea
@@ -136,11 +134,9 @@ class MonitorDescargas:
         barra._monitor_ultimo = ahora
 
         descargado = self.formato_bytes(bytes_actuales)
-        velocidad = self.formato_bytes(
-            barra._monitor_velocidad
-        ) + "/s"
-
-        porcentaje_texto = ""
+        velocidad = (
+            self.formato_bytes(barra._monitor_velocidad) + "/s"
+        )
 
         if bytes_totales and bytes_totales > 0:
 
@@ -149,21 +145,18 @@ class MonitorDescargas:
                 max(0, bytes_actuales / bytes_totales * 100)
             )
 
-            porcentaje_texto = f" | {porcentaje:.1f}%"
-
-            progreso_local = bytes_actuales / bytes_totales
-
             progreso_general = (
                 self.inicio
-                + (self.fin - self.inicio) * progreso_local
+                + (self.fin - self.inicio)
+                * porcentaje / 100
             )
 
             total_texto = self.formato_bytes(bytes_totales)
 
             mensaje = (
                 f"Descargando {self.etapa}: "
-                f"{descargado} / {total_texto}"
-                f"{porcentaje_texto} | {velocidad}"
+                f"{descargado} / {total_texto} | "
+                f"{porcentaje:.1f}% | {velocidad}"
             )
 
         else:
@@ -173,13 +166,10 @@ class MonitorDescargas:
             mensaje = (
                 f"Descargando {self.etapa}: "
                 f"{descargado} | {velocidad} "
-                f"(tamaño total desconocido)"
+                "(tamaño total desconocido)"
             )
 
-        self.callback(
-            progreso_general,
-            mensaje
-        )
+        self.callback(progreso_general, mensaje)
 
 
 class MotorDoblaje:
@@ -232,10 +222,23 @@ class MotorDoblaje:
             0
         )
 
+    # ---------------------------------------------------------
+    # NOTIFICACIONES
+    # ---------------------------------------------------------
+
     def notificar(self, porcentaje, mensaje):
 
         if self.callback:
-            self.callback(porcentaje, mensaje)
+            try:
+                self.callback(porcentaje, mensaje)
+            except Exception:
+                logging.exception(
+                    "Error notificando progreso a la interfaz"
+                )
+
+    # ---------------------------------------------------------
+    # MONITOR DE DESCARGAS
+    # ---------------------------------------------------------
 
     @contextmanager
     def monitor_descargas(
@@ -245,12 +248,6 @@ class MotorDoblaje:
         fin,
         torch_hub=False
     ):
-        """
-        Intercepta barras tqdm y las convierte en progreso real.
-
-        Se restauran todas las referencias al terminar para no
-        dejar modificaciones globales permanentes.
-        """
 
         monitor = MonitorDescargas(
             self.callback,
@@ -289,7 +286,6 @@ class MotorDoblaje:
 
         try:
 
-            # tqdm principal y su variante automática.
             for nombre in [
                 "tqdm",
                 "tqdm.auto",
@@ -302,14 +298,12 @@ class MotorDoblaje:
                 except Exception:
                     pass
 
-            # PyTorch Hub: descarga de checkpoints de Demucs.
             if torch_hub:
                 reemplazar(
                     self.torch.hub,
                     "tqdm"
                 )
 
-            # Hugging Face Hub.
             for nombre in [
                 "huggingface_hub.file_download",
                 "huggingface_hub.utils.tqdm",
@@ -318,20 +312,15 @@ class MotorDoblaje:
 
                 try:
                     modulo = importlib.import_module(nombre)
-
                     reemplazar(modulo, "tqdm")
                     reemplazar(modulo, "hf_tqdm")
-
                 except Exception:
                     pass
 
-            # Coqui TTS y sus módulos de descarga.
             for nombre, modulo in list(sys.modules.items()):
 
-                if not nombre.startswith("TTS"):
-                    continue
-
-                reemplazar(modulo, "tqdm")
+                if nombre.startswith("TTS"):
+                    reemplazar(modulo, "tqdm")
 
             yield
 
@@ -349,6 +338,72 @@ class MotorDoblaje:
                     )
                 except Exception:
                     pass
+
+    # ---------------------------------------------------------
+    # MONITOR REAL DE DEMUCS
+    # ---------------------------------------------------------
+
+    @contextmanager
+    def monitor_demucs(self, registrar):
+
+        detener = threading.Event()
+
+        estado = {
+            "inicio": time.monotonic(),
+            "ultimo_cpu": time.process_time(),
+            "ultimo_aviso": 0
+        }
+
+        def vigilar():
+
+            while not detener.wait(5):
+
+                ahora = time.monotonic()
+                cpu_actual = time.process_time()
+
+                diferencia_cpu = (
+                    cpu_actual - estado["ultimo_cpu"]
+                )
+
+                estado["ultimo_cpu"] = cpu_actual
+
+                transcurrido = int(
+                    ahora - estado["inicio"]
+                )
+
+                if diferencia_cpu >= 0.05:
+
+                    mensaje = (
+                        "Demucs: CPU activa | "
+                        f"tiempo transcurrido: {transcurrido}s"
+                    )
+
+                else:
+
+                    mensaje = (
+                        "Demucs: sin actividad de CPU detectable | "
+                        f"tiempo transcurrido: {transcurrido}s. "
+                        "Puede estar esperando descarga, memoria o disco."
+                    )
+
+                registrar(
+                    mensaje,
+                    progreso=0.20
+                )
+
+        hilo = threading.Thread(
+            target=vigilar,
+            daemon=True,
+            name="DemucsMonitor"
+        )
+
+        hilo.start()
+
+        try:
+            yield
+        finally:
+            detener.set()
+            hilo.join(timeout=2)
 
     # ---------------------------------------------------------
     # FFmpeg
@@ -380,54 +435,136 @@ class MotorDoblaje:
             )
 
     # ---------------------------------------------------------
-    # Demucs
+    # DEMUCS CON REGISTRO DE DIAGNÓSTICO
     # ---------------------------------------------------------
 
     def separar_voces(self, audio_orig, work_dir):
 
-        self.notificar(
-            0.20,
-            "Demucs: preparando separación de voces..."
-        )
+        work_dir = Path(work_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
 
-        from demucs.separate import main as demucs_main
+        log_path = work_dir / "demucs.log"
+
+        lock_log = threading.Lock()
+
+        def registrar(mensaje, progreso=0.20):
+
+            linea = (
+                f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] "
+                f"{mensaje}"
+            )
+
+            with lock_log:
+
+                try:
+                    with open(
+                        log_path,
+                        "a",
+                        encoding="utf-8"
+                    ) as archivo:
+
+                        archivo.write(linea + "\n")
+                        archivo.flush()
+
+                except Exception:
+                    pass
+
+            self.notificar(progreso, mensaje)
+
+        audio_path = Path(audio_orig)
+
+        registrar("Iniciando diagnóstico de Demucs.")
+        registrar(f"Audio: {audio_path}")
+        registrar(f"Directorio: {work_dir}")
+        registrar(f"Dispositivo: {self.device}")
+
+        if not audio_path.is_file():
+
+            raise FileNotFoundError(
+                f"No existe el audio: {audio_path}"
+            )
+
+        registrar(
+            f"Tamaño del audio: "
+            f"{audio_path.stat().st_size} bytes"
+        )
 
         stdout_original = sys.stdout
         stderr_original = sys.stderr
         argumentos_originales = sys.argv[:]
 
-        if sys.stdout is None:
-            sys.stdout = SalidaSegura()
-
-        if sys.stderr is None:
-            sys.stderr = SalidaSegura()
-
         try:
+
+            registrar("Importando Demucs.")
+
+            from demucs.separate import main as demucs_main
+
+            registrar("Importación de Demucs completada.")
+
+            registrar("Comprobando modelo htdemucs.")
 
             sys.argv = [
                 "demucs",
                 "--two-stems=vocals",
-                "-n", "htdemucs",
-                "-o", str(work_dir),
-                str(audio_orig)
+                "-n",
+                "htdemucs",
+                "-o",
+                str(work_dir),
+                str(audio_path)
             ]
 
-            with self.monitor_descargas(
-                "Demucs",
-                0.20,
-                0.30,
-                torch_hub=True
-            ):
+            # Capturar también los mensajes de Demucs en PyInstaller.
+            # El mismo archivo recibe stdout y stderr.
+            registro_salida = open(
+                log_path,
+                "a",
+                encoding="utf-8",
+                buffering=1
+            )
 
-                demucs_main()
+            try:
 
-        except Exception:
+                sys.stdout = registro_salida
+                sys.stderr = registro_salida
+
+                registrar(
+                    "Iniciando demucs_main()."
+                )
+
+                with self.monitor_demucs(registrar):
+                    demucs_main()
+
+                registrar(
+                    "demucs_main() terminó sin excepciones.",
+                    progreso=0.29
+                )
+
+            finally:
+
+                sys.stdout = stdout_original
+                sys.stderr = stderr_original
+
+                registro_salida.close()
+
+        except Exception as error:
+
+            registrar(
+                f"ERROR: {type(error).__name__}: {error}"
+            )
+
+            registrar(
+                traceback.format_exc()
+            )
 
             logging.exception(
                 "Error durante la separación con Demucs"
             )
 
-            raise
+            raise RuntimeError(
+                f"Falló la separación con Demucs.\n"
+                f"Consultá el registro:\n{log_path}\n\n"
+                f"Error: {error}"
+            ) from error
 
         finally:
 
@@ -436,33 +573,54 @@ class MotorDoblaje:
             sys.stderr = stderr_original
 
         carpeta_resultado = (
-            Path(work_dir)
+            work_dir
             / "htdemucs"
-            / Path(audio_orig).stem
+            / audio_path.stem
         )
 
         vocals_path = carpeta_resultado / "vocals.wav"
         no_vocals_path = carpeta_resultado / "no_vocals.wav"
 
+        registrar(
+            f"Buscando resultados en: {carpeta_resultado}"
+        )
+
         if not vocals_path.is_file():
+
+            registrar(
+                "ERROR: no se encontró vocals.wav."
+            )
+
             raise RuntimeError(
-                "Demucs no generó vocals.wav."
+                "Demucs terminó, pero no generó vocals.wav.\n"
+                f"Revisá el diagnóstico:\n{log_path}"
             )
 
         if not no_vocals_path.is_file():
-            raise RuntimeError(
-                "Demucs no generó no_vocals.wav."
+
+            registrar(
+                "ERROR: no se encontró no_vocals.wav."
             )
 
-        self.notificar(
-            0.30,
-            "Demucs: separación completada."
+            raise RuntimeError(
+                "Demucs terminó, pero no generó no_vocals.wav.\n"
+                f"Revisá el diagnóstico:\n{log_path}"
+            )
+
+        registrar(
+            "Se encontraron vocals.wav y no_vocals.wav.",
+            progreso=0.30
+        )
+
+        registrar(
+            "Separación de voces completada correctamente.",
+            progreso=0.30
         )
 
         return str(vocals_path), str(no_vocals_path)
 
     # ---------------------------------------------------------
-    # Procesamiento principal
+    # PROCESAMIENTO PRINCIPAL
     # ---------------------------------------------------------
 
     def procesar(
@@ -472,7 +630,6 @@ class MotorDoblaje:
         idioma="es"
     ):
 
-        from pathlib import Path
         from pydub import AudioSegment
         from deep_translator import GoogleTranslator
 
@@ -485,6 +642,7 @@ class MotorDoblaje:
         )
 
         if not Path(video_entrada).is_file():
+
             raise FileNotFoundError(
                 f"No se encuentra el video:\n{video_entrada}"
             )
@@ -501,7 +659,7 @@ class MotorDoblaje:
         )
 
         # -----------------------------------------------------
-        # 1. Extracción de audio
+        # 1. EXTRACCIÓN DE AUDIO
         # -----------------------------------------------------
 
         self.notificar(
@@ -525,12 +683,13 @@ class MotorDoblaje:
         ])
 
         if not Path(audio_orig).is_file():
+
             raise RuntimeError(
                 "No se pudo extraer el audio del video."
             )
 
         # -----------------------------------------------------
-        # 2. Demucs
+        # 2. DEMUCS
         # -----------------------------------------------------
 
         vocals_path, no_vocals_path = self.separar_voces(
@@ -539,7 +698,7 @@ class MotorDoblaje:
         )
 
         # -----------------------------------------------------
-        # 3. WhisperX
+        # 3. WHISPERX
         # -----------------------------------------------------
 
         self.notificar(
@@ -576,12 +735,13 @@ class MotorDoblaje:
         )
 
         if not result.get("segments"):
+
             raise RuntimeError(
                 "WhisperX no detectó diálogos."
             )
 
         # -----------------------------------------------------
-        # 4. Alineación
+        # 4. ALINEACIÓN
         # -----------------------------------------------------
 
         idioma_detectado = result["language"]
@@ -615,7 +775,7 @@ class MotorDoblaje:
         del model_a
 
         # -----------------------------------------------------
-        # 5. Identificación de personajes
+        # 5. IDENTIFICACIÓN DE PERSONAJES
         # -----------------------------------------------------
 
         if self.hf_token:
@@ -654,7 +814,7 @@ class MotorDoblaje:
         )
 
         # -----------------------------------------------------
-        # 6. Muestras de voz
+        # 6. MUESTRAS DE VOZ
         # -----------------------------------------------------
 
         self.notificar(
@@ -748,7 +908,7 @@ class MotorDoblaje:
         errores_dialogos = []
 
         # -----------------------------------------------------
-        # 8. Traducción y clonación
+        # 8. TRADUCCIÓN Y CLONACIÓN
         # -----------------------------------------------------
 
         for i, seg in enumerate(segments):
@@ -819,6 +979,7 @@ class MotorDoblaje:
                 )
 
                 if not traducido:
+
                     raise RuntimeError(
                         "La traducción está vacía."
                     )
@@ -836,6 +997,7 @@ class MotorDoblaje:
                 )
 
                 if not Path(tts_out).is_file():
+
                     raise RuntimeError(
                         "XTTS no generó el archivo de audio."
                     )
@@ -897,7 +1059,7 @@ class MotorDoblaje:
             )
 
         # -----------------------------------------------------
-        # 9. Mezcla
+        # 9. MEZCLA
         # -----------------------------------------------------
 
         self.notificar(
@@ -924,7 +1086,7 @@ class MotorDoblaje:
         )
 
         # -----------------------------------------------------
-        # 10. Renderizado
+        # 10. RENDERIZADO
         # -----------------------------------------------------
 
         self.notificar(
@@ -944,6 +1106,7 @@ class MotorDoblaje:
         ])
 
         if not Path(video_salida).is_file():
+
             raise RuntimeError(
                 "No se encontró el video final."
             )
