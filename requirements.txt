@@ -2,9 +2,10 @@ customtkinter
 faster-whisper
 whisperx
 demucs
-TTS
+coqui-tts
 deep-translator
 pydub
 torch
 torchaudio
+torchcodec
 pyinstaller
