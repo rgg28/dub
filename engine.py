@@ -1,23 +1,25 @@
 import os
 import sys
+import time
 import subprocess
 import logging
+import importlib
 from pathlib import Path
+from contextlib import contextmanager
 
 # Debe establecerse antes de importar Coqui TTS.
 os.environ["COQUI_TOS_AGREED"] = "1"
+os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "0"
 
 
 class SalidaSegura:
-    """Sustituye stdout/stderr cuando PyInstaller usa --windowed."""
+    """Evita errores de stdout/stderr en PyInstaller --windowed."""
 
     encoding = "utf-8"
     errors = "replace"
 
     def write(self, texto):
-        if texto is None:
-            return 0
-        return len(texto)
+        return len(texto) if texto is not None else 0
 
     def flush(self):
         pass
@@ -35,14 +37,161 @@ class SalidaSegura:
         return False
 
 
+class MonitorDescargas:
+    """Convierte las actualizaciones de tqdm en eventos para la interfaz."""
+
+    def __init__(self, callback, etapa, inicio, fin):
+        from tqdm.auto import tqdm
+
+        self.callback = callback
+        self.etapa = etapa
+        self.inicio = inicio
+        self.fin = fin
+        self.tqdm_original = tqdm
+        self.clase = self._crear_clase(tqdm)
+
+    @staticmethod
+    def formato_bytes(valor):
+        if valor is None:
+            return "desconocido"
+
+        valor = float(valor)
+
+        unidades = ["B", "KB", "MB", "GB", "TB"]
+
+        for unidad in unidades:
+            if valor < 1024:
+                return f"{valor:.1f} {unidad}"
+
+            valor /= 1024
+
+        return f"{valor:.1f} PB"
+
+    def _crear_clase(self, tqdm_original):
+        monitor = self
+
+        class TqdmMonitor(tqdm_original):
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+
+                self._monitor_inicio = time.monotonic()
+                self._monitor_ultimo = 0
+                self._monitor_n_anterior = 0
+                self._monitor_velocidad = 0
+
+                monitor.actualizar(self, forzar=True)
+
+            def update(self, n=1):
+                resultado = super().update(n)
+
+                monitor.actualizar(self)
+
+                return resultado
+
+            def refresh(self, *args, **kwargs):
+                resultado = super().refresh(*args, **kwargs)
+
+                monitor.actualizar(self)
+
+                return resultado
+
+            def close(self):
+                try:
+                    monitor.actualizar(self, forzar=True)
+                finally:
+                    super().close()
+
+        return TqdmMonitor
+
+    def actualizar(self, barra, forzar=False):
+
+        if not self.callback:
+            return
+
+        ahora = time.monotonic()
+
+        if not forzar and ahora - barra._monitor_ultimo < 0.4:
+            return
+
+        transcurrido = max(
+            ahora - barra._monitor_inicio,
+            0.001
+        )
+
+        bytes_actuales = getattr(barra, "n", 0)
+        bytes_totales = getattr(barra, "total", None)
+
+        diferencia = bytes_actuales - barra._monitor_n_anterior
+
+        velocidad_instantanea = diferencia / max(
+            ahora - barra._monitor_ultimo,
+            0.001
+        ) if barra._monitor_ultimo else 0
+
+        if velocidad_instantanea > 0:
+            barra._monitor_velocidad = velocidad_instantanea
+
+        barra._monitor_n_anterior = bytes_actuales
+        barra._monitor_ultimo = ahora
+
+        descargado = self.formato_bytes(bytes_actuales)
+        velocidad = self.formato_bytes(
+            barra._monitor_velocidad
+        ) + "/s"
+
+        porcentaje_texto = ""
+
+        if bytes_totales and bytes_totales > 0:
+
+            porcentaje = min(
+                100,
+                max(0, bytes_actuales / bytes_totales * 100)
+            )
+
+            porcentaje_texto = f" | {porcentaje:.1f}%"
+
+            progreso_local = bytes_actuales / bytes_totales
+
+            progreso_general = (
+                self.inicio
+                + (self.fin - self.inicio) * progreso_local
+            )
+
+            total_texto = self.formato_bytes(bytes_totales)
+
+            mensaje = (
+                f"Descargando {self.etapa}: "
+                f"{descargado} / {total_texto}"
+                f"{porcentaje_texto} | {velocidad}"
+            )
+
+        else:
+
+            progreso_general = self.inicio
+
+            mensaje = (
+                f"Descargando {self.etapa}: "
+                f"{descargado} | {velocidad} "
+                f"(tamaño total desconocido)"
+            )
+
+        self.callback(
+            progreso_general,
+            mensaje
+        )
+
+
 class MotorDoblaje:
 
     def __init__(self, hf_token="", callback_progreso=None):
+
         self.callback = callback_progreso
         self.hf_token = hf_token.strip()
 
-        # PyTorch se importa al iniciar el procesamiento.
         import torch
+
+        self.torch = torch
 
         self.device = (
             "cuda" if torch.cuda.is_available() else "cpu"
@@ -52,11 +201,14 @@ class MotorDoblaje:
             "float16" if self.device == "cuda" else "int8"
         )
 
-        # Localizar FFmpeg junto al programa portable.
         if getattr(sys, "frozen", False):
-            carpeta_programa = Path(sys.executable).resolve().parent
+            carpeta_programa = Path(
+                sys.executable
+            ).resolve().parent
         else:
-            carpeta_programa = Path(__file__).resolve().parent
+            carpeta_programa = Path(
+                __file__
+            ).resolve().parent
 
         candidatos_ffmpeg = [
             carpeta_programa / "bin" / "ffmpeg.exe",
@@ -81,8 +233,122 @@ class MotorDoblaje:
         )
 
     def notificar(self, porcentaje, mensaje):
+
         if self.callback:
             self.callback(porcentaje, mensaje)
+
+    @contextmanager
+    def monitor_descargas(
+        self,
+        etapa,
+        inicio,
+        fin,
+        torch_hub=False
+    ):
+        """
+        Intercepta barras tqdm y las convierte en progreso real.
+
+        Se restauran todas las referencias al terminar para no
+        dejar modificaciones globales permanentes.
+        """
+
+        monitor = MonitorDescargas(
+            self.callback,
+            etapa,
+            inicio,
+            fin
+        )
+
+        original = monitor.tqdm_original
+        nueva_clase = monitor.clase
+
+        modificaciones = []
+
+        def reemplazar(modulo, atributo):
+
+            if modulo is None:
+                return
+
+            try:
+                valor = getattr(modulo, atributo)
+
+                if valor is original:
+
+                    modificaciones.append(
+                        (modulo, atributo, valor)
+                    )
+
+                    setattr(
+                        modulo,
+                        atributo,
+                        nueva_clase
+                    )
+
+            except Exception:
+                pass
+
+        try:
+
+            # tqdm principal y su variante automática.
+            for nombre in [
+                "tqdm",
+                "tqdm.auto",
+                "tqdm.std",
+            ]:
+
+                try:
+                    modulo = importlib.import_module(nombre)
+                    reemplazar(modulo, "tqdm")
+                except Exception:
+                    pass
+
+            # PyTorch Hub: descarga de checkpoints de Demucs.
+            if torch_hub:
+                reemplazar(
+                    self.torch.hub,
+                    "tqdm"
+                )
+
+            # Hugging Face Hub.
+            for nombre in [
+                "huggingface_hub.file_download",
+                "huggingface_hub.utils.tqdm",
+                "huggingface_hub._snapshot_download",
+            ]:
+
+                try:
+                    modulo = importlib.import_module(nombre)
+
+                    reemplazar(modulo, "tqdm")
+                    reemplazar(modulo, "hf_tqdm")
+
+                except Exception:
+                    pass
+
+            # Coqui TTS y sus módulos de descarga.
+            for nombre, modulo in list(sys.modules.items()):
+
+                if not nombre.startswith("TTS"):
+                    continue
+
+                reemplazar(modulo, "tqdm")
+
+            yield
+
+        finally:
+
+            for modulo, atributo, valor_original in reversed(
+                modificaciones
+            ):
+
+                try:
+                    setattr(
+                        modulo,
+                        atributo,
+                        valor_original
+                    )
+                except Exception:
+                    pass
 
     # ---------------------------------------------------------
     # FFmpeg
@@ -102,6 +368,7 @@ class MotorDoblaje:
         )
 
         if resultado.returncode != 0:
+
             detalle = (
                 resultado.stderr.strip()
                 or resultado.stdout.strip()
@@ -113,25 +380,22 @@ class MotorDoblaje:
             )
 
     # ---------------------------------------------------------
-    # Demucs: separación de voces y música
+    # Demucs
     # ---------------------------------------------------------
 
     def separar_voces(self, audio_orig, work_dir):
 
         self.notificar(
             0.20,
-            "Separando voces y música. "
-            "Si es la primera vez, se descargará Demucs..."
+            "Demucs: preparando separación de voces..."
         )
 
-        import sys
         from demucs.separate import main as demucs_main
 
         stdout_original = sys.stdout
         stderr_original = sys.stderr
         argumentos_originales = sys.argv[:]
 
-        # En PyInstaller --windowed, stdout y stderr pueden ser None.
         if sys.stdout is None:
             sys.stdout = SalidaSegura()
 
@@ -148,15 +412,25 @@ class MotorDoblaje:
                 str(audio_orig)
             ]
 
-            demucs_main()
+            with self.monitor_descargas(
+                "Demucs",
+                0.20,
+                0.30,
+                torch_hub=True
+            ):
+
+                demucs_main()
 
         except Exception:
+
             logging.exception(
-                "Error durante la separación de voces con Demucs"
+                "Error durante la separación con Demucs"
             )
+
             raise
 
         finally:
+
             sys.argv = argumentos_originales
             sys.stdout = stdout_original
             sys.stderr = stderr_original
@@ -180,6 +454,11 @@ class MotorDoblaje:
                 "Demucs no generó no_vocals.wav."
             )
 
+        self.notificar(
+            0.30,
+            "Demucs: separación completada."
+        )
+
         return str(vocals_path), str(no_vocals_path)
 
     # ---------------------------------------------------------
@@ -194,9 +473,6 @@ class MotorDoblaje:
     ):
 
         from pathlib import Path
-
-        # Los modelos se descargan cuando se necesitan.
-        import whisperx
         from pydub import AudioSegment
         from deep_translator import GoogleTranslator
 
@@ -210,8 +486,7 @@ class MotorDoblaje:
 
         if not Path(video_entrada).is_file():
             raise FileNotFoundError(
-                f"No se encuentra el video de entrada:\n"
-                f"{video_entrada}"
+                f"No se encuentra el video:\n{video_entrada}"
             )
 
         work_dir = str(
@@ -255,7 +530,7 @@ class MotorDoblaje:
             )
 
         # -----------------------------------------------------
-        # 2. Separación con Demucs
+        # 2. Demucs
         # -----------------------------------------------------
 
         vocals_path, no_vocals_path = self.separar_voces(
@@ -264,27 +539,36 @@ class MotorDoblaje:
         )
 
         # -----------------------------------------------------
-        # 3. Transcripción con WhisperX
+        # 3. WhisperX
         # -----------------------------------------------------
 
         self.notificar(
             0.30,
-            "Cargando Whisper Medium. "
-            "Si es la primera vez, se descargará..."
+            "WhisperX Medium: comprobando modelo y caché..."
         )
 
-        model = whisperx.load_model(
-            "medium",
-            self.device,
-            compute_type=self.compute_type
-        )
+        import whisperx
+
+        with self.monitor_descargas(
+            "WhisperX Medium",
+            0.30,
+            0.38
+        ):
+
+            model = whisperx.load_model(
+                "medium",
+                self.device,
+                compute_type=self.compute_type
+            )
 
         self.notificar(
             0.38,
-            "Transcribiendo diálogos..."
+            "WhisperX: transcribiendo diálogos..."
         )
 
-        audio_wx = whisperx.load_audio(vocals_path)
+        audio_wx = whisperx.load_audio(
+            vocals_path
+        )
 
         result = model.transcribe(
             audio_wx,
@@ -293,25 +577,30 @@ class MotorDoblaje:
 
         if not result.get("segments"):
             raise RuntimeError(
-                "WhisperX no detectó diálogos en el video."
+                "WhisperX no detectó diálogos."
             )
 
         # -----------------------------------------------------
-        # 4. Alineación temporal
+        # 4. Alineación
         # -----------------------------------------------------
 
         idioma_detectado = result["language"]
 
         self.notificar(
             0.43,
-            "Cargando modelo de alineación "
-            "para el idioma detectado..."
+            "WhisperX: cargando modelo de alineación..."
         )
 
-        model_a, metadata = whisperx.load_align_model(
-            language_code=idioma_detectado,
-            device=self.device
-        )
+        with self.monitor_descargas(
+            "Modelo de alineación",
+            0.43,
+            0.46
+        ):
+
+            model_a, metadata = whisperx.load_align_model(
+                language_code=idioma_detectado,
+                device=self.device
+            )
 
         result = whisperx.align(
             result["segments"],
@@ -333,15 +622,23 @@ class MotorDoblaje:
 
             self.notificar(
                 0.47,
-                "Cargando modelo de identificación de personajes..."
+                "WhisperX: cargando identificación de personajes..."
             )
 
-            diarize_model = whisperx.DiarizationPipeline(
-                use_auth_token=self.hf_token,
-                device=self.device
-            )
+            with self.monitor_descargas(
+                "Identificación de personajes",
+                0.47,
+                0.51
+            ):
 
-            diarize_segments = diarize_model(audio_wx)
+                diarize_model = whisperx.DiarizationPipeline(
+                    use_auth_token=self.hf_token,
+                    device=self.device
+                )
+
+                diarize_segments = diarize_model(
+                    audio_wx
+                )
 
             result = whisperx.assign_word_speakers(
                 diarize_segments,
@@ -357,7 +654,7 @@ class MotorDoblaje:
         )
 
         # -----------------------------------------------------
-        # 6. Muestras de voz por personaje
+        # 6. Muestras de voz
         # -----------------------------------------------------
 
         self.notificar(
@@ -374,9 +671,7 @@ class MotorDoblaje:
                 "DEFAULT"
             )
 
-            duracion = (
-                seg["end"] - seg["start"]
-            )
+            duracion = seg["end"] - seg["start"]
 
             if 2.0 <= duracion <= 15.0:
 
@@ -418,20 +713,25 @@ class MotorDoblaje:
                     )
 
         # -----------------------------------------------------
-        # 7. Cargar XTTS-v2
+        # 7. XTTS-v2
         # -----------------------------------------------------
 
         self.notificar(
             0.60,
-            "Cargando XTTS-v2. "
-            "Si es la primera vez, se descargará..."
+            "XTTS-v2: comprobando modelo y caché..."
         )
 
-        from TTS.api import TTS
+        with self.monitor_descargas(
+            "XTTS-v2",
+            0.60,
+            0.62
+        ):
 
-        tts = TTS(
-            "tts_models/multilingual/multi-dataset/xtts_v2"
-        ).to(self.device)
+            from TTS.api import TTS
+
+            tts = TTS(
+                "tts_models/multilingual/multi-dataset/xtts_v2"
+            ).to(self.device)
 
         translator = GoogleTranslator(
             source="auto",
@@ -448,7 +748,7 @@ class MotorDoblaje:
         errores_dialogos = []
 
         # -----------------------------------------------------
-        # 8. Traducción y clonación de voz
+        # 8. Traducción y clonación
         # -----------------------------------------------------
 
         for i, seg in enumerate(segments):
@@ -489,9 +789,6 @@ class MotorDoblaje:
                 speaker,
                 (0, None)
             )[1]
-
-            # Crear muestra alternativa si no existe una
-            # muestra suficientemente larga del personaje.
 
             if not ref_wav or not os.path.isfile(ref_wav):
 
@@ -547,8 +844,6 @@ class MotorDoblaje:
                     tts_out
                 )
 
-                # Acelerar moderadamente las frases largas.
-
                 if len(voz) > duracion_ms:
 
                     factor = min(
@@ -602,7 +897,7 @@ class MotorDoblaje:
             )
 
         # -----------------------------------------------------
-        # 9. Mezcla de voces y música
+        # 9. Mezcla
         # -----------------------------------------------------
 
         self.notificar(
@@ -629,7 +924,7 @@ class MotorDoblaje:
         )
 
         # -----------------------------------------------------
-        # 10. Renderizado final
+        # 10. Renderizado
         # -----------------------------------------------------
 
         self.notificar(
@@ -650,8 +945,7 @@ class MotorDoblaje:
 
         if not Path(video_salida).is_file():
             raise RuntimeError(
-                "FFmpeg terminó, pero no se encontró "
-                "el video final."
+                "No se encontró el video final."
             )
 
         self.notificar(
